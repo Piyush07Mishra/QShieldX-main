@@ -29,11 +29,12 @@ const steps = [
 
 export default function WizardPage() {
   const router = useRouter()
-  const { isDemoMode, data } = useGlobalData()
+  const { isDemoMode, data, setDemoMode, refreshData } = useGlobalData()
   const [step, setStep] = React.useState(1)
   const [isSubmitting, setIsSubmitting] = React.useState(false)
   const [isBuildingCbom, setIsBuildingCbom] = React.useState(false)
   const [cbomStep, setCbomStep] = React.useState(0)
+  const [scanError, setScanError] = React.useState<string | null>(null)
   
 const [primaryDomain, setPrimaryDomain] = React.useState("mypay.com");
   const [sourceType, setSourceType] = React.useState("repository");
@@ -106,18 +107,76 @@ const [businessCriticality, setBusinessCriticality] =
     setIsSubmitting(true)
     setIsBuildingCbom(true)
     setCbomStep(0)
+    setScanError(null)
 
-    // Animate through CBOM build steps then redirect
-    const stepDelays = [600, 1100, 800, 900, 600]
-    let acc = 0
+    const timers: ReturnType<typeof setTimeout>[] = []
+    const stepDelays = [500, 1800, 3500, 6000]
     stepDelays.forEach((delay, i) => {
-      acc += delay
-      setTimeout(() => setCbomStep(i + 1), acc)
+      timers.push(setTimeout(() => setCbomStep(i + 1), delay))
     })
 
-    setTimeout(() => {
-      router.push("/overview")
-    }, 4000)
+    try {
+      const token =
+        typeof window !== "undefined" ? window.localStorage.getItem("access_token") : null
+      const extraSubdomains = subdomains
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+
+      const resp = await fetch("/api/targets", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          domain: domain.trim(),
+          organization_name: orgName.trim() || domain.trim(),
+          repository_url: repoUrl.trim() || null,
+          industry: industry.trim() || "Enterprise",
+          shelf_life_years: shelfLife[0] || 12,
+          business_criticality: criticality,
+          subdomains: extraSubdomains,
+          mode: scope.external && advancedDetectionEnabled ? "deep" : "fast",
+          scan_configuration: {
+            scope,
+            engines,
+            branch,
+            folder,
+            cloudProvider,
+            cidr,
+            advancedDetectionEnabled,
+          },
+        }),
+      })
+
+      const result = await resp.json()
+      if (!resp.ok) {
+        throw new Error(result?.error || result?.detail || "External scan failed")
+      }
+
+      timers.forEach(clearTimeout)
+      setCbomStep(5)
+
+      if (typeof window !== "undefined") {
+        window.localStorage.setItem("qshieldx-demo-mode", "false")
+      }
+      setDemoMode(false)
+      await refreshData()
+
+      setTimeout(() => {
+        if (result?.targetId) {
+          router.push(`/targets/${result.targetId}`)
+        } else {
+          router.push("/overview")
+        }
+      }, 600)
+    } catch (err: any) {
+      timers.forEach(clearTimeout)
+      setIsBuildingCbom(false)
+      setIsSubmitting(false)
+      setScanError(err?.message || "Failed to complete external OSINT scan.")
+    }
   }
 
   return (
@@ -942,6 +1001,12 @@ const [businessCriticality, setBusinessCriticality] =
                       <strong>Notice:</strong> This action will dispatch multiple autonomous AI agents (Planner, Discovery, Classification, Threat Intel, Quantum Risk, CBOM). Ensure you are authorized to scan the provided targets.
                     </div>
                   </div>
+
+                  {scanError && (
+                    <div className="bg-destructive/10 border border-destructive/30 text-destructive p-4 rounded-lg text-sm">
+                      <strong>External Scan Error:</strong> {scanError}
+                    </div>
+                  )}
 
                 </CardContent>
               </Card>
