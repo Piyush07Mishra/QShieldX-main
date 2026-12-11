@@ -30,6 +30,12 @@ NMAP_BIN = os.getenv("NMAP_BIN") or (
     else "nmap"
 )
 
+OPENSSL_BIN = os.getenv("OPENSSL_BIN") or (
+    "/opt/homebrew/bin/openssl"
+    if os.path.exists("/opt/homebrew/bin/openssl")
+    else "/usr/bin/openssl"
+)
+
 COMMON_PORTS: dict[int, str] = {
     21: "FTP",
     22: "SSH",
@@ -378,6 +384,39 @@ def _test_tls_protocol(host: str, port: int, tls_ver: ssl.TLSVersion) -> bool:
         return False
 
 
+def _probe_pqc_group_openssl(host: str, port: int) -> tuple[str | None, str | None, int | None]:
+    """Use OpenSSL 3.5+ s_client to inspect negotiated TLS 1.3 PQC key-exchange group and cipher."""
+    if not os.path.exists(OPENSSL_BIN):
+        return None, None, None
+    try:
+        proc = subprocess.run(
+            [
+                OPENSSL_BIN,
+                "s_client",
+                "-connect",
+                f"{host}:{port}",
+                "-servername",
+                host,
+                "-groups",
+                "X25519MLKEM768:X25519:P-256",
+            ],
+            input="",
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        out = proc.stdout or ""
+        group_match = re.search(r"Negotiated TLS1\.3 group:\s*(\S+)", out, re.IGNORECASE)
+        cipher_match = re.search(r"Cipher is\s+(\S+)", out, re.IGNORECASE)
+        group = group_match.group(1).strip() if group_match else None
+        cipher = cipher_match.group(1).strip() if cipher_match else None
+        bits = 256 if (cipher and ("256" in cipher or "CHACHA20" in cipher)) else 128 if (cipher and "128" in cipher) else None
+        return group, cipher, bits
+    except Exception:
+        return None, None, None
+
+
 def probe_tls_certificate(host: str, port: int = 443) -> dict[str, Any] | None:
     """Perform a live TLS handshake and extract X.509, cipher, protocol, and testssl-format data."""
     try:
@@ -427,18 +466,30 @@ def probe_tls_certificate(host: str, port: int = 443) -> dict[str, Any] | None:
     supports_tls10 = _test_tls_protocol(host, port, ssl.TLSVersion.TLSv1)
 
     cipher_name, _, cipher_bits = cipher_tuple
-    is_pqc_hybrid = any(tok in cipher_name.upper() for tok in ("MLKEM", "KYBER", "MLDSA"))
+    pqc_group, ossl_cipher, ossl_bits = _probe_pqc_group_openssl(host, port)
+    if ossl_cipher and ossl_cipher != "(NONE)":
+        cipher_name = ossl_cipher
+    if ossl_bits:
+        cipher_bits = ossl_bits
+
+    has_mlkem_kex = bool(pqc_group and any(tok in pqc_group.upper() for tok in ("MLKEM", "KYBER")))
+    has_strong_symmetric = (cipher_bits or 0) >= 256
     is_legacy_sig = "sha1" in sig_alg_name.lower() or "md5" in sig_alg_name.lower()
 
-    if is_pqc_hybrid:
+    # Transport is HNDL-safe ("Quantum Ready") when hybrid ML-KEM key exchange + 256-bit AEAD + modern non-RSA cert are active
+    if has_mlkem_kex and has_strong_symmetric and pub_alg != "RSA" and not is_legacy_sig:
         quantum_status = "Quantum Ready"
+    elif pub_alg == "RSA" and key_size <= 2048:
+        quantum_status = "Vulnerable"
     elif pub_alg in ("RSA", "ECDSA", "Ed25519", "Ed448", "DSA"):
-        quantum_status = "Vulnerable" if pub_alg == "RSA" and key_size <= 2048 else "At Risk" if pub_alg == "ECDSA" else "Vulnerable"
+        quantum_status = "At Risk" if pub_alg == "ECDSA" else "Vulnerable"
     else:
         quantum_status = "At Risk"
 
     # Grade calculation for testssl-compatible Asset Detail view
     score = 92 if supports_tls13 else 78
+    if has_mlkem_kex and has_strong_symmetric:
+        score = max(score, 96)
     if supports_tls10 or supports_tls11:
         score -= 22
     if is_legacy_sig:
@@ -447,11 +498,14 @@ def probe_tls_certificate(host: str, port: int = 443) -> dict[str, Any] | None:
         score -= 30
     grade = "A+" if score >= 90 else "A" if score >= 80 else "B" if score >= 70 else "C"
 
+    kex_label = pqc_group or ("ECDHE" if supports_tls13 or supports_tls12 else "RSA")
+    algo_summary = f"ML-KEM-768 ({pqc_group}) + {pub_alg}-{key_size}" if has_mlkem_kex and quantum_status == "Quantum Ready" else f"{pub_alg}-{key_size}" if key_size else pub_alg
+
     testssl_array = [
         {"id": "overall_grade", "severity": "OK" if score >= 80 else "MEDIUM", "finding": grade},
         {"id": "final_score", "severity": "INFO", "finding": str(max(0, score))},
         {"id": "protocol_support_score", "severity": "INFO", "finding": "95" if (supports_tls13 and not supports_tls10 and not supports_tls11) else "70"},
-        {"id": "key_exchange_score", "severity": "INFO", "finding": "90" if is_pqc_hybrid else "75"},
+        {"id": "key_exchange_score", "severity": "INFO", "finding": "98" if has_mlkem_kex else "75"},
         {"id": "cipher_strength_score", "severity": "INFO", "finding": "95" if (cipher_bits or 0) >= 256 else "80"},
         {"id": "SSLv2", "severity": "OK", "finding": "not offered"},
         {"id": "SSLv3", "severity": "OK", "finding": "not offered"},
@@ -472,7 +526,7 @@ def probe_tls_certificate(host: str, port: int = 443) -> dict[str, Any] | None:
         {"id": "cert_notAfter", "severity": "INFO", "finding": not_after},
         {"id": "cert_keySize", "severity": "INFO", "finding": f"{pub_alg} {key_size} bits"},
         {"id": "cert_signatureAlgorithm", "severity": "HIGH" if is_legacy_sig else "INFO", "finding": sig_alg_name},
-        {"id": "negotiated_cipher", "severity": "INFO", "finding": f"{cipher_name} ({cipher_bits} bits) over {tls_version}"},
+        {"id": "negotiated_cipher", "severity": "INFO", "finding": f"{cipher_name} ({cipher_bits} bits) / KEX {kex_label} over {tls_version}"},
     ]
 
     return {
@@ -484,7 +538,9 @@ def probe_tls_certificate(host: str, port: int = 443) -> dict[str, Any] | None:
         "signature_algorithm": sig_alg_name,
         "public_key_algorithm": pub_alg,
         "key_length": key_size,
-        "algorithm_label": f"{pub_alg}-{key_size}" if key_size else pub_alg,
+        "algorithm_label": algo_summary,
+        "key_exchange_group": kex_label,
+        "has_mlkem_kex": has_mlkem_kex,
         "expiry": not_after,
         "not_before": not_before,
         "days_remaining": days_remaining,
@@ -754,6 +810,16 @@ def run_external_osint_scan(
                     f"{host_name} uses elliptic-curve key authentication vulnerable to Shor's algorithm.",
                     f"CN={tls_info['cn']}; Signature={tls_info['signature_algorithm']}",
                     "Transition certificate signatures to FIPS 204 ML-DSA-65 dual/hybrid chain.",
+                )
+
+            if tls_info.get("has_mlkem_kex"):
+                _record_algo(
+                    f"ML-KEM-768 ({tls_info.get('key_exchange_group', 'X25519MLKEM768')})",
+                    host_name,
+                    "768-bit PQC Hybrid",
+                    "Low",
+                    "Retain (FIPS 203 Hybrid Active)",
+                    "Monitor",
                 )
 
             if tls_info["tls_version"] == "TLSv1.3":
