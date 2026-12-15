@@ -5,7 +5,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from ai_service_demo.database.client import db
-from ai_service_demo.routes import auth, cbom, issue, projects, repository
+from ai_service_demo.routes import auth, cbom, external_scan, issue, projects, repository
 
 
 load_dotenv()
@@ -48,3 +48,4 @@ app.include_router(projects.router)
 app.include_router(cbom.router)
 app.include_router(issue.router)
 app.include_router(repository.router)
+app.include_router(external_scan.router)

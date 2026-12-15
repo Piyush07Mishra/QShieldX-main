@@ -1,49 +1,35 @@
-import { NextResponse } from 'next/server';
-import { createClient } from '@/lib/supabase-server';
+import { NextResponse } from "next/server";
+
+export const maxDuration = 300;
+const BACKEND_URL = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8000";
 
 export async function POST(request: Request) {
   try {
     const payload = await request.json();
-    const supabase = await createClient();
-    
-    // Get the current user
-    const { data: { user } } = await supabase.auth.getUser();
-    
-    if (!user) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
+    const authHeader = request.headers.get("authorization");
+
+    const resp = await fetch(`${BACKEND_URL}/api/external-scan`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        ...(authHeader ? { Authorization: authHeader } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+
+    const data = await resp.json();
+    if (!resp.ok) {
+      return NextResponse.json(
+        { error: data?.detail || "External OSINT scan failed" },
+        { status: resp.status }
+      );
     }
 
-    const newJob = {
-      user_id: user.id,
-      target_domain: payload.domain,
-      status: "running",
-      mode: "fast",
-      organization_name: payload.organization_name,
-      repository_url: payload.repository_url,
-      industry: payload.industry,
-      shelf_life_years: payload.shelf_life_years,
-      business_criticality: payload.business_criticality,
-      scan_configuration: payload.scan_configuration || {},
-    };
-
-    const { data: result, error } = await supabase
-      .from('scan_jobs')
-      .insert(newJob)
-      .select()
-      .single();
-      
-    if (error) {
-      throw error;
-    }
-
+    return NextResponse.json(data, { status: 201 });
+  } catch (error: any) {
+    console.error("Failed to execute external scan:", error);
     return NextResponse.json(
-      { success: true, target: result },
-      { status: 201 }
-    );
-  } catch (error) {
-    console.error("Failed to add target:", error);
-    return NextResponse.json(
-      { error: 'Failed to create target' },
+      { error: error?.message || "Failed to execute external scan" },
       { status: 500 }
     );
   }
